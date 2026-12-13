@@ -1,0 +1,173 @@
+From 5f358df47d53960753d4880db219e23f2e04a44d Mon Sep 17 00:00:00 2001
+From: nc23t <187144057+nc23t@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:15:41 -0800
+Subject: [PATCH 1/2] Use bridge networks for ICS/DMZ zones on Wi-Fi-only hosts
+
+Replace the macvlan b-ics-net/c-dmz-net with Linux bridges named br-ics
+and br-dmz, keeping the same subnets and container IPs. Move Docker's
+IPAM gateway to .254 because the router claims .1 on each zone itself
+(network-init.py), and Docker assigns the IPAM gateway to the host
+bridge.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docker-compose.yml | 32 ++++++++++++++++++--------------
+ 1 file changed, 18 insertions(+), 14 deletions(-)
+
+diff --git a/docker-compose.yml b/docker-compose.yml
+index dc138b1..c973492 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -304,31 +304,35 @@ services:
+         BUILD_CREATED: ${BUILD_CREATED:-unknown}
+ 
+ networks:
+-  # Each zone gets its own 802.1Q sub-interface of the host NIC as its
+-  # macvlan parent (Docker creates eth0.95/eth0.90 itself). With both
+-  # zones on plain "eth0", every macvlan endpoint shared one L2 broadcast
+-  # domain: Kali (DMZ) got direct ARP replies from the PLC and EWS, and
+-  # could add a 192.168.95.x alias and reach the PLC without ever touching
+-  # the router - firewall, Suricata and arpmon all saw nothing. Macvlans
+-  # on different parents can't reach each other directly on the host, so
+-  # cross-zone traffic has to be routed through the router again.
++  # framework-bridge: Wi-Fi-only host, so macvlan (which needs a wired
++  # parent NIC with VLAN subinterfaces) is replaced by one Linux bridge per
++  # zone. Each zone is still its own L2 broadcast domain, so Kali cannot
++  # ARP the PLC or reach it via a 192.168.95.x alias, and Docker's
++  # inter-network isolation drops host-forwarded traffic between br-dmz
++  # and br-ics. Cross-zone traffic therefore still has to go through the
++  # router (.200), which every zone container routes to explicitly.
++  #
++  # Docker's IPAM gateway is assigned to the host bridge, so it is moved to
++  # .254: the router claims .1 on each zone itself (network-init.py), and
++  # leaving Docker on .1 would put the same address on the host and router.
++  # Fixed bridge names give host-side Suricata stable interfaces.
+   b-ics-net:
+-    driver: macvlan
++    driver: bridge
+     driver_opts:
+-      parent: eth0.95  # Replace "eth0" with your actual host NIC, keep ".95"
++      com.docker.network.bridge.name: br-ics
+     ipam:
+       config:
+         - subnet: 192.168.95.0/24
+-          gateway: 192.168.95.1
++          gateway: 192.168.95.254
+ 
+   c-dmz-net:
+-    driver: macvlan
++    driver: bridge
+     driver_opts:
+-      parent: eth0.90  # Replace "eth0" with your actual host NIC, keep ".90"
++      com.docker.network.bridge.name: br-dmz
+     ipam:
+       config:
+         - subnet: 192.168.90.0/24
+-          gateway: 192.168.90.1
++          gateway: 192.168.90.254
+ 
+ 
+   a-grfics-admin:
+-- 
+2.56.1
+
+
+From 630809b22f3231ec49a8764378d1d7cffb528b35 Mon Sep 17 00:00:00 2001
+From: nc23t <187144057+nc23t@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:15:41 -0800
+Subject: [PATCH 2/2] Bind all published ports to 127.0.0.1
+
+Docker's published ports bypass firewalld, so without a host IP every lab
+UI (Kali noVNC, Caldera, PLC, HMI, EWS) was reachable from whatever Wi-Fi
+network the laptop joined. Bind them to loopback only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docker-compose.yml | 22 +++++++++++-----------
+ 1 file changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/docker-compose.yml b/docker-compose.yml
+index c973492..b2c57f1 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -14,7 +14,7 @@ services:
+     cap_add:
+       - NET_ADMIN
+     ports:
+-      - "80:80"
++      - "127.0.0.1:80:80"
+     healthcheck:
+       test: ["CMD", "nc", "-z", "localhost", "55555"]
+       interval: 5s
+@@ -45,7 +45,7 @@ services:
+     cap_add:
+       - NET_ADMIN
+     ports:
+-      - "8080:8080"
++      - "127.0.0.1:8080:8080"
+     healthcheck:
+       test: ["CMD", "curl", "-sf", "http://localhost:8080/"]
+       interval: 15s
+@@ -79,7 +79,7 @@ services:
+     cap_add:
+       - NET_ADMIN
+     ports:
+-      - "6080:6080"
++      - "127.0.0.1:6080:6080"
+     healthcheck:
+       test: ["CMD", "curl", "-sf", "http://localhost:6080/"]
+       interval: 15s
+@@ -111,7 +111,7 @@ services:
+     cap_add:
+       - NET_ADMIN
+     ports:
+-      - "6081:8080"
++      - "127.0.0.1:6081:8080"
+     healthcheck:
+       test: ["CMD", "curl", "-sf", "http://localhost:8080/"]
+       interval: 15s
+@@ -141,7 +141,7 @@ services:
+     cap_add:
+       - NET_ADMIN
+     ports:
+-      - "6088:6080"
++      - "127.0.0.1:6088:6080"
+     healthcheck:
+       test: ["CMD", "curl", "-sf", "http://localhost:6080/"]
+       interval: 15s
+@@ -182,7 +182,7 @@ services:
+     environment:
+       - FWUI_SECRET_KEY=some-long-secret-you-generate
+     ports:
+-     - "51820:51820/udp"
++     - "127.0.0.1:51820:51820/udp"
+     volumes:
+      - router_config:/etc/firewall
+     networks:
+@@ -203,7 +203,7 @@ services:
+         BUILD_CREATED: ${BUILD_CREATED:-unknown}
+     restart: unless-stopped
+     ports:
+-      - "8888:8888"
++      - "127.0.0.1:8888:8888"
+     healthcheck:
+       test: ["CMD", "curl", "-sf", "http://localhost:8888/"]
+       interval: 15s
+@@ -231,10 +231,10 @@ services:
+         BUILD_CREATED: ${BUILD_CREATED:-unknown}
+     restart: unless-stopped
+     ports:
+-      - "1514:1514"     # Wazuh agent enrollment
+-      - "1515:1515"     # Wazuh agent communication
+-      - "55000:55000"   # Wazuh REST API
+-      - "5601:5601"     # Dashboard HTTP
++      - "127.0.0.1:1514:1514"     # Wazuh agent enrollment
++      - "127.0.0.1:1515:1515"     # Wazuh agent communication
++      - "127.0.0.1:55000:55000"   # Wazuh REST API
++      - "127.0.0.1:5601:5601"     # Dashboard HTTP
+     cap_add:
+       - NET_ADMIN
+     volumes:
+-- 
+2.56.1
+
