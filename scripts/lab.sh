@@ -4,7 +4,7 @@
 # Usage:
 #   scripts/lab.sh setup-key        store your Anthropic API key once (hidden prompt)
 #   scripts/lab.sh up [--no-browser]  start every layer, skipping ones already running
-#   scripts/lab.sh status           read-only health report (no sudo)
+#   scripts/lab.sh status           read-only health report (no sudo, unless DOCKER="sudo docker")
 #   scripts/lab.sh logs             follow Suricata's human-readable alert log
 #   scripts/lab.sh down [--keep-containers]   stop everything in reverse order
 #
@@ -33,6 +33,16 @@ if [[ -f "$CONF_DIR/lab.conf" ]]; then
 fi
 
 LAB_IFACE="${LAB_IFACE:-eno1}"                       # physical NIC (macvlan parent)
+# Per-machine settings. The defaults are the macvlan/eno1 setup; a bridge
+# setup (e.g. Wi-Fi-only laptop) overrides them in lab.conf. See README.
+LAB_IFACES="${LAB_IFACES:-$LAB_IFACE}"               # every interface Suricata captures on
+SURICATA_ARGS="${SURICATA_ARGS:--i $LAB_IFACE}"      # capture args (bridges: --af-packet, ifaces from suricata.yaml)
+DOCKER="${DOCKER:-docker}"                           # "sudo docker" if your user is not in the docker group
+GRFICS_DIR="${GRFICS_DIR:-$LAB_ROOT}"                # folder holding GRFICSv3's docker-compose.yml
+PYTHON="${PYTHON:-python3}"                          # interpreter for the pipeline (e.g. a venv's python)
+MODBUS_READ_MODE="${MODBUS_READ_MODE:-docker}"       # passed to the pipeline: docker | host
+MODBUS_READ_SOURCE_IP="${MODBUS_READ_SOURCE_IP:-}"   # passed to the pipeline: host's ICS address in host mode
+ALERT_GROUP_BY="${ALERT_GROUP_BY:-flow}"             # passed to the pipeline: flow | tuple
 SURICATA_CONF="${SURICATA_CONF:-/etc/suricata/suricata.yaml}"
 SURICATA_PIDFILE="${SURICATA_PIDFILE:-/run/suricata-lab.pid}"
 EVE_LOG="${EVE_LOG:-/var/log/suricata/eve.json}"
@@ -58,31 +68,40 @@ record() { RESULTS+=("$1"); }
 fail()   { FAILED=1; record "$1"; warn "$1"; }
 
 # docker compose v2 is a plugin ("docker compose"); v1 is a separate binary.
+# $DOCKER is left unquoted on purpose so "sudo docker" splits into two words.
 compose() {
-    if docker compose version >/dev/null 2>&1; then
-        docker compose -f "$LAB_ROOT/docker-compose.yml" "$@"
+    # shellcheck disable=SC2086
+    if $DOCKER compose version >/dev/null 2>&1; then
+        $DOCKER compose -f "$GRFICS_DIR/docker-compose.yml" "$@"
     else
-        docker-compose -f "$LAB_ROOT/docker-compose.yml" "$@"
+        $DOCKER-compose -f "$GRFICS_DIR/docker-compose.yml" "$@"
     fi
 }
 
 container_health() {
     # Prints the health status, or the run state for containers with no healthcheck.
-    docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+    # shellcheck disable=SC2086
+    $DOCKER inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
         "$1" 2>/dev/null || echo "missing"
 }
 
-suricata_running() {
+suricata_pids() {
     # A process named Suricata-Main is not enough: the packaged systemd unit
     # also runs under this name, often bound to a placeholder interface like
-    # eth0. Only count an instance that is actually capturing on LAB_IFACE.
+    # eth0, and a container's own Suricata (e.g. the router's) shows up in the
+    # host's process list too. Only print host instances started with our
+    # capture args.
     local pid
     for pid in $(pgrep -x Suricata-Main 2>/dev/null); do
-        if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- "-i $LAB_IFACE"; then
-            return 0
+        grep -q 'docker-' "/proc/$pid/cgroup" 2>/dev/null && continue
+        if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- "$SURICATA_ARGS"; then
+            echo "$pid"
         fi
     done
-    return 1
+}
+
+suricata_running() {
+    [[ -n "$(suricata_pids)" ]]
 }
 
 pipeline_running() {
@@ -122,11 +141,14 @@ cmd_setup_key() {
 
 preflight() {
     command -v docker >/dev/null || die "docker not found on PATH."
-    docker info >/dev/null 2>&1 || die "Cannot talk to Docker (is the daemon up and your user in the docker group?)."
-    python3 - <<'PY' 2>/dev/null || die "Missing Python packages. Run: pip install flask flask-cors anthropic --break-system-packages"
-import flask, flask_cors, anthropic  # noqa: F401
-PY
-    ip link show "$LAB_IFACE" >/dev/null 2>&1 || die "Interface '$LAB_IFACE' not found. Set LAB_IFACE to your physical NIC."
+    # shellcheck disable=SC2086
+    $DOCKER info >/dev/null 2>&1 || die "Cannot talk to Docker (is the daemon up? Is your user in the docker group, or DOCKER=\"sudo docker\" set in lab.conf?)."
+    [[ -f "$GRFICS_DIR/docker-compose.yml" ]] || die "No docker-compose.yml in $GRFICS_DIR. Set GRFICS_DIR in lab.conf."
+    local mods="flask flask_cors anthropic"
+    [[ "$MODBUS_READ_MODE" == "host" ]] && mods+=" pymodbus"
+    "$PYTHON" -c "import ${mods// /, }" 2>/dev/null || die "Missing Python packages for $PYTHON. Run: $PYTHON -m pip install ${mods//_/-}"
+    # Capture interfaces are checked in start_suricata, not here: Docker bridges
+    # (br-ics/br-dmz) only exist once the containers are up.
 
     [[ -f "$KEY_FILE" ]] || die "No API key file. Run: scripts/lab.sh setup-key"
     local mode
@@ -185,20 +207,29 @@ start_suricata() {
         return 0
     fi
 
+    local ifc
+    for ifc in $LAB_IFACES; do
+        if ! ip link show "$ifc" >/dev/null 2>&1; then
+            fail "suricata   : interface '$ifc' not found (set LAB_IFACE or LAB_IFACES in lab.conf)"
+            return 1
+        fi
+    done
+
     # The packaged systemd unit captures on the interface named in suricata.yaml
     # (often a placeholder like eth0), so it can sit in a restart loop and compete
     # with our capture on the real NIC. Stop it for this session (runtime only).
     case "$(systemctl is-active suricata 2>/dev/null || true)" in
         active|activating)
-            say "Stopping the system suricata service (it is not bound to $LAB_IFACE)..."
+            say "Stopping the system suricata service (it is not bound to $LAB_IFACES)..."
             sudo systemctl stop suricata || true
             ;;
     esac
 
-    say "Starting Suricata on $LAB_IFACE..."
-    # -D daemonizes so no terminal is held, -c is the config, -i binds the capture
-    # interface, --pidfile lets `down` stop exactly this instance.
-    if ! sudo suricata -D -c "$SURICATA_CONF" -i "$LAB_IFACE" --pidfile "$SURICATA_PIDFILE" >/dev/null 2>&1; then
+    say "Starting Suricata on $LAB_IFACES..."
+    # -D daemonizes so no terminal is held, -c is the config, SURICATA_ARGS picks
+    # the capture interface(s), --pidfile lets `down` stop exactly this instance.
+    # shellcheck disable=SC2086
+    if ! sudo suricata -c "$SURICATA_CONF" $SURICATA_ARGS -D --pidfile "$SURICATA_PIDFILE" >/dev/null 2>&1; then
         fail "suricata   : failed to start (validate with: sudo suricata -T -c $SURICATA_CONF -v)"
         return 1
     fi
@@ -211,7 +242,7 @@ start_suricata() {
     done
     sleep 2
     if suricata_running; then
-        record "suricata   : running on $LAB_IFACE"
+        record "suricata   : running on $LAB_IFACES"
     else
         fail "suricata   : exited during startup (validate with: sudo suricata -T -c $SURICATA_CONF -v)"
         return 1
@@ -234,8 +265,10 @@ start_pipeline() {
         # shellcheck disable=SC1090
         . "$KEY_FILE"
         set +a
+        export MODBUS_READ_MODE MODBUS_READ_SOURCE_IP ALERT_GROUP_BY
+        export SURICATA_IFACES="$LAB_IFACES"
         cd "$LAB_ROOT"
-        exec nohup python3 ics_alert_pipeline.py >>"$PIPELINE_LOG" 2>&1
+        exec nohup "$PYTHON" ics_alert_pipeline.py >>"$PIPELINE_LOG" 2>&1
     ) &
     echo $! > "$PIPELINE_PID"
 
@@ -266,8 +299,10 @@ cmd_up() {
     local open_browser=1
     [[ "${1:-}" == "--no-browser" ]] && open_browser=0
 
-    preflight
+    # sudo first, so a DOCKER="sudo docker" preflight check does not prompt
+    # with its output hidden.
     start_sudo_keepalive
+    preflight
 
     start_containers || true
     start_suricata   || true
@@ -336,9 +371,10 @@ cmd_down() {
         if [[ -r "$SURICATA_PIDFILE" ]]; then
             sudo kill "$(cat "$SURICATA_PIDFILE")" || true
         else
-            # Fallback: match only our own invocation, so a broken systemd
-            # instance on another interface is left alone.
-            sudo pkill -f -- "-i $LAB_IFACE --pidfile $SURICATA_PIDFILE" || true
+            # Fallback: match only our own invocation (see suricata_pids), so a
+            # broken systemd instance on another interface is left alone.
+            # shellcheck disable=SC2046
+            sudo kill $(suricata_pids) || true
         fi
     fi
 

@@ -146,6 +146,96 @@ python3 ics_alert_pipeline.py
 
 Then open `dashboard.html` in a browser.
 
+## Running the lab on a Wi-Fi-only Fedora laptop
+
+The lab was moved to a Framework Laptop 13 (Fedora Workstation 45, Wi-Fi only, SELinux enforcing, firewalld active) with Docker Engine 29 and Suricata 8.0.8. This section records what had to change and the hurdles hit along the way.
+
+### Bridge networking instead of macvlan
+
+GRFICSv3 puts the ICS (`192.168.95.0/24`) and DMZ (`192.168.90.0/24`) zones on macvlan networks with VLAN subinterfaces of a wired NIC. Macvlan does not work over Wi-Fi, so both networks were changed to Linux bridges on a local branch of GRFICSv3 (`framework-bridge`), keeping the same subnets and container IPs:
+
+```yaml
+b-ics-net:
+  driver: bridge
+  driver_opts:
+    com.docker.network.bridge.name: br-ics
+  ipam:
+    config:
+      - subnet: 192.168.95.0/24
+        gateway: 192.168.95.254
+```
+
+`c-dmz-net` follows the same pattern with `br-dmz` and `192.168.90.254`. The fixed bridge names give Suricata stable interfaces to listen on.
+
+* **Gateway moved to .254.** On a bridge network Docker assigns the IPAM gateway address to the host bridge. The GRFICSv3 router container adds `.1` on each zone itself at startup (`router/usr/lib/grfics/network-init.py`), so leaving Docker on `.1` would put the same address on the host and the router.
+* **Cross-zone traffic still goes through the router.** Each zone container adds an explicit route to the other zone via the router at `.200`, and default routes go to the admin bridge, so the `.254` host address never carries cross-zone traffic. This was verified from Kali: a route to the PLC via the host's `.254` address was dropped by Docker's inter-network isolation, and a `192.168.95.x` alias on Kali got no ARP reply because the two bridges are separate L2 domains. HMI to PLC Modbus traffic was captured entering and leaving the router.
+* **The host can now reach both zones directly.** Under macvlan the host was cut off from the lab networks; on bridges it holds `.254` in each zone. Containers still cannot use the host as a path between zones, but Modbus sent from the host to the PLC counts as an unauthorized source for the custom rules.
+
+### Published ports bound to localhost
+
+GRFICSv3 publishes its UIs (simulation, PLC, EWS, HMI, Kali noVNC, Caldera) without a host IP, so Docker bound them to `0.0.0.0` and `[::]` and they were reachable from the Wi-Fi network. Docker's published ports bypass firewalld, so this was fixed in the compose file by binding every published port to loopback, for example `"127.0.0.1:6088:6080"`. Afterwards `ss -tlnu` showed every lab port on `127.0.0.1` only, and requests to the laptop's Wi-Fi address got no connection.
+
+### Docker needs sudo
+
+The user account is deliberately not in the `docker` group, so every `docker` and `docker compose` command runs with `sudo`. Sudo on this laptop uses fingerprint authentication, which does not work in a shell without a terminal: commands that need sudo were run from a normal terminal tab.
+
+### Suricata on br-ics and br-dmz instead of eno1
+
+Changes to `/etc/suricata/suricata.yaml` (original kept as `suricata.yaml.orig`):
+
+* `af-packet` listens on `br-ics` (cluster-id 99) and `br-dmz` (cluster-id 98) with `cluster_flow`. In promiscuous mode the bridge device sees frames forwarded between containers, not only traffic to the host.
+* `app-layer.protocols.modbus.enabled: yes`.
+* `stream.midstream: true` (see hurdles below).
+* `rule-files` loads `/etc/suricata/rules/local.rules`. Fedora's default `suricata.rules` entry was commented out because `suricata-update` has not been run.
+
+Run with the standard pidfile so logrotate can signal it:
+
+```bash
+sudo suricata -c /etc/suricata/suricata.yaml --af-packet -D --pidfile /var/run/suricata.pid
+```
+
+All six custom rules load on Suricata 8.0.8 with no syntax or deprecation errors. A cross-zone attack is seen twice, once on each bridge, because Suricata watches both legs of the router.
+
+### Pipeline in a virtual environment
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install flask flask-cors anthropic pymodbus
+```
+
+`.env` holds `ANTHROPIC_API_KEY` and is listed in `.gitignore` along with `.venv/`. The pipeline reads `/var/log/suricata/eve.json`, which is Fedora's default path.
+
+### Per-machine settings (lab.conf)
+
+The code is the same on every machine. `scripts/lab.sh` reads `~/.config/grficsv3/lab.conf` if it exists (it lives outside the repo), and its defaults match the original wired macvlan setup, so a machine without the file behaves as before. The laptop's file:
+
+```bash
+LAB_IFACES="br-ics br-dmz"                  # checked by preflight, shown on the dashboard
+SURICATA_ARGS="--af-packet"                 # capture on the af-packet interfaces in suricata.yaml
+SURICATA_PIDFILE=/run/suricata.pid          # the pidfile logrotate signals
+DOCKER="sudo docker"                        # user is not in the docker group
+GRFICS_DIR="$HOME/Projects/GRFICSv3"        # where GRFICSv3's docker-compose.yml lives
+PYTHON="$LAB_ROOT/.venv/bin/python"
+LAB_KEY_FILE="$LAB_ROOT/.env"
+MODBUS_READ_MODE=host                       # live PLC reads from the host, not docker exec into kali
+MODBUS_READ_SOURCE_IP=192.168.95.254        # drop the alerts those reads trigger
+ALERT_GROUP_BY=tuple                        # one group per attack, not one per bridge
+```
+
+The last three are passed to the pipeline as environment variables. To run the pipeline by hand with the same behaviour, export them before starting it.
+
+* **Live reads from the host.** The pipeline's physical-effect check reads the targeted register and reactor pressure from the PLC. The default runs that read inside the kali container with `docker exec`, which fails without docker group membership. On bridges the host holds `192.168.95.254` on `br-ics`, so host mode runs the same read-only query directly from the pipeline's Python. Suricata flags those reads as unauthorized Modbus (sid 1000010), so the pipeline drops alerts from `MODBUS_READ_SOURCE_IP` to the PLC.
+* **Grouping by connection instead of flow_id.** Suricata gives the same connection a different `flow_id` on each bridge, so grouping by `flow_id` turned one attack into two groups. Tuple mode groups by protocol, addresses and ports, which are identical on both bridges because the router does not NAT.
+
+### Hurdles and fixes
+
+* **eve.json not readable by the pipeline.** Fedora's `/var/log/suricata` is `0750 suricata:suricata`. Fixed with a read-only ACL for the one user, plus a default ACL so files Suricata creates later stay readable: `setfacl -m u:<user>:rx`, `setfacl -m d:u:<user>:r` on the directory, and `setfacl -m u:<user>:r` on the existing `eve.json`. Suricata creates `eve.json` as `0640`, so the ACL mask is `r--` and the user's effective permission is `r--`.
+* **Pre-existing Modbus sessions were not inspected.** The HMI and PLC keep long-lived Modbus TCP connections that were opened before Suricata started. Suricata only fully tracks connections it saw start, so those sessions never got protocol detection and no traffic was labelled Modbus. Fixed with `stream.midstream: true`.
+* **One attack produced six alerts.** Sid 1000010 matches every client-to-server packet of a Modbus flow (request, ACK, FIN), and the flow is seen on both bridges. Tuple grouping (above) puts all six in one group.
+* **Live reads returned "unavailable".** See host mode above.
+* **A Suricata process was already running.** The GRFICSv3 router container runs its own Suricata, which shows up in the host's `ps`. It lives in a `docker-*.scope` cgroup and writes inside the container, so it does not conflict with the host instance.
+* **Kali has no `ip` command.** The Kali image only ships net-tools, so lab tests inside Kali use `route`, `ifconfig` and `/proc/net/arp`.
+
 ## Project status and roadmap
 
 This is an active portfolio project. The core detection layer (custom Suricata ruleset, live alert capture, and AI enrichment pipeline) is fully functional and demonstrated end-to-end in the documentation. The following pieces are scoped and planned but not yet implemented, and are documented here so the current scope is transparent.
@@ -162,12 +252,13 @@ This is an active portfolio project. The core detection layer (custom Suricata r
 
 **Tool-call completeness under token budget.** Forced tool use eliminates format drift (Claude can no longer wander outside the schema), but it does not guarantee the call finishes before hitting the token ceiling. A sufficiently long explanation can still get the `actions`/`tags` fields cut off mid-generation, which is what raising `max_tokens` to 1500 fixed for the cases observed so far. This class of regression is now caught automatically: the eval harness (`evals/`, see above) runs a high-severity frozen case through the real pipeline and would fail loudly instead of needing a live re-test to notice.
 
-**Suricata 7.0.3 ARP alerting.** Rule 1000005 (ARP spoofing detection) was designed but abandoned because Suricata 7.0.3 does not implement `alert arp` signatures despite the configuration toggle existing. This is documented in the writeup as a real-world tooling gap. Detection of the ARP-based MITM attack currently relies on the downstream Modbus rules catching the falsified traffic rather than the ARP layer itself.
+**Suricata 7.0.3 ARP alerting.** Rule 1000005 (ARP spoofing detection) was designed but abandoned because Suricata 7.0.3 does not implement `alert arp` signatures despite the configuration toggle existing. This is documented in the writeup as a real-world tooling gap. Detection of the ARP-based MITM attack currently relies on the downstream Modbus rules catching the falsified traffic rather than the ARP layer itself. Re-tested on Suricata 8.0.8: `alert arp` signatures are still rejected. Suricata 8 does add an EVE `arp` event logger (disabled by default), which could support ARP spoofing detection downstream of Suricata.
+
+**Suricata does not start at boot.** On the Fedora laptop Suricata is started by `scripts/lab.sh up` or by hand after the lab is up, because it needs `br-ics` and `br-dmz` to exist. A systemd unit ordered after Docker is the planned fix.
+
+**eve.json rotation.** The pipeline opens `eve.json` once. After logrotate renames it, the pipeline keeps reading the old file and misses new alerts until it is restarted. Logrotate also only signals the pid in `/var/run/suricata.pid`, so Suricata should be started with that pidfile.
 
 ## Credits and licensing
 
 The GRFICSv3 simulation is developed by [Fortiphyd Logic](https://www.fortiphyd.com/) and licensed under their terms. Upstream repo: [github.com/Fortiphyd/GRFICSv3](https://github.com/Fortiphyd/GRFICSv3). This repository contains only my own work: documentation, custom Suricata rules, the AI enrichment pipeline, and the dashboard. No GRFICSv3 source code is included or redistributed here.
 
-## About
-
-Portfolio project by Nathaniel, CyberAICorps Scholarship for Service (SFS) recipient at Cal State San Bernardino. Career focus: ICS and OT critical infrastructure security, with interest in CISA, DoE/CESER, and Idaho National Laboratory.

@@ -507,7 +507,7 @@
 </div>
 
 <div class="bottom-bar">
-  <div class="bottom-stat"><div class="dot" style="background:var(--green)"></div>Suricata &middot; eno1</div>
+  <div class="bottom-stat"><div class="dot" style="background:var(--green)"></div><span id="suricata-ifaces">Suricata &middot; eno1</span></div>
   <div class="bottom-stat"><div class="dot" style="background:var(--purple)"></div>Claude Sonnet 4.6</div>
   <div class="bottom-stat"><div class="dot" style="background:var(--blue)"></div>/var/log/suricata/eve.json</div>
   <div class="bottom-stat" style="margin-left:auto" id="last-update">Last update: &mdash;</div>
@@ -1103,6 +1103,9 @@ async function fetchStatus() {
   try {
     const res = await fetch(`${API_BASE}/status`, { signal: AbortSignal.timeout(3000) });
     const status = await res.json();
+    if (status.suricata_ifaces) {
+      document.getElementById('suricata-ifaces').textContent = `Suricata · ${status.suricata_ifaces}`;
+    }
     const banner = document.getElementById('degraded-banner');
     if (status.ai_degraded) {
       const pct = Math.round((status.recent_error_rate ?? 0) * 100);

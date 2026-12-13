@@ -17,11 +17,13 @@ USAGE
 
   Then open dashboard.html in a browser.
   Make sure Suricata is running live: sudo suricata -c /etc/suricata/suricata.yaml -i eno1
+  (or start everything with scripts/lab.sh up; see PER-MACHINE SETTINGS below)
 """
 
 import json
 import os
 import subprocess
+import sys
 import time
 import threading
 from datetime import datetime, timezone
@@ -66,6 +68,28 @@ PLC_IP                = "192.168.95.2"
 MODBUS_READ_VANTAGE   = os.environ.get("MODBUS_READ_VANTAGE_CONTAINER", "kali")
 MODBUS_READ_TIMEOUT   = 4     # seconds to wait for a single docker exec read
 PRESSURE_INPUT_REG    = 108   # reactor pressure, a real sensor value (see SYSTEM_PROMPT)
+
+# ─── PER-MACHINE SETTINGS ────────────────────────────────────────────────────
+# Defaults match the macvlan setup (one wired NIC, eno1). Other machines set
+# these as environment variables; scripts/lab.sh exports them from
+# ~/.config/grficsv3/lab.conf.
+#
+# MODBUS_READ_MODE: "docker" (default) runs each live read inside
+# MODBUS_READ_VANTAGE via `docker exec`, as described above. "host" runs the
+# same read from this Python process, for bridge-network setups where the host
+# itself holds an address on the ICS network (e.g. 192.168.95.254 on br-ics)
+# and the user may not have password-less docker access. Needs pymodbus.
+MODBUS_READ_MODE      = os.environ.get("MODBUS_READ_MODE", "docker")
+# Source IP of this pipeline's own host-mode reads. Suricata flags them as
+# unauthorized Modbus traffic (sid 1000010), so alerts from this IP to the PLC
+# are dropped before enrichment instead of being analyzed as an attack.
+MODBUS_READ_SOURCE_IP = os.environ.get("MODBUS_READ_SOURCE_IP", "")
+# ALERT_GROUP_BY: "flow" (default) groups same-packet alerts by flow_id.
+# "tuple" groups by src/dst IP, ports and protocol instead, for setups where
+# Suricata captures one packet on two interfaces: on bridges, kali -> PLC
+# crosses br-dmz and br-ics and gets a different flow_id on each.
+ALERT_GROUP_BY        = os.environ.get("ALERT_GROUP_BY", "flow")
+SURICATA_IFACES       = os.environ.get("SURICATA_IFACES", "eno1")   # shown on the dashboard
 
 # ─── RULE CATALOG ────────────────────────────────────────────────────────────
 # Descriptions used in the system prompt so Claude knows what each rule means.
@@ -267,6 +291,8 @@ def status():
     )
     return jsonify({
         "suricata_log": EVE_LOG_PATH,
+        "suricata_ifaces": SURICATA_IFACES,
+        "modbus_read_mode": MODBUS_READ_MODE,
         "model": MODEL,
         "alerts_in_memory": len(alerts),
         "api_connected": client is not None,
@@ -439,14 +465,17 @@ def _modbus_read(kind: str, address: int, count: int = 1) -> str:
         f"print({value_expr} if not r.isError() else 'ERROR')\n"
         "c.close()\n"
     )
+    if MODBUS_READ_MODE == "host":
+        cmd, vantage = [sys.executable, "-c", code], "this host"
+    else:
+        cmd, vantage = ["docker", "exec", MODBUS_READ_VANTAGE, "python3", "-c", code], MODBUS_READ_VANTAGE
     try:
         result = subprocess.run(
-            ["docker", "exec", MODBUS_READ_VANTAGE, "python3", "-c", code],
-            capture_output=True, text=True, timeout=MODBUS_READ_TIMEOUT,
+            cmd, capture_output=True, text=True, timeout=MODBUS_READ_TIMEOUT,
         )
         out = result.stdout.strip()
         if result.returncode != 0 or not out or out == "ERROR":
-            return f"unavailable (could not read {kind} {address} from {MODBUS_READ_VANTAGE})"
+            return f"unavailable (could not read {kind} {address} from {vantage})"
         return out
     except Exception as e:
         return f"unavailable (read error: {e})"
@@ -570,7 +599,13 @@ def group_key(raw: dict) -> str:
     """Key that identifies 'the same packet' across multiple matched rules.
     Suricata assigns one flow_id per TCP flow and fires all matching rules
     for it with the same flow_id, so that's the precise key. Fall back to
-    source/destination/timestamp for any event missing it."""
+    source/destination/timestamp for any event missing it.
+    With ALERT_GROUP_BY="tuple", the connection's addresses, ports and
+    protocol are the key instead, so one packet captured on two interfaces
+    (two flow_ids) still lands in one group."""
+    if ALERT_GROUP_BY == "tuple":
+        return (f"tuple-{raw.get('proto')}-{raw.get('src_ip')}:{raw.get('src_port')}"
+                f"-{raw.get('dest_ip')}:{raw.get('dest_port')}")
     flow_id = raw.get("flow_id")
     if flow_id is not None:
         return f"flow-{flow_id}"
@@ -762,6 +797,17 @@ def _flush_group(members: list[dict]) -> None:
     """Process one group of same-packet alerts: take the shared physical
     facts ONCE (see gather_physical_facts's docstring for why), then enrich
     every member with those same facts so they describe the same reality."""
+    # One row per rule: drop repeat firings of the same sid in this group
+    # (other packets of the connection, or the same packet seen on a second
+    # interface). Claude calls run one after another and take ~18s each, so
+    # RATE_LIMIT_SEC can expire mid-group and let repeats through otherwise.
+    seen, unique = set(), []
+    for m in members:
+        sid = m.get("alert", {}).get("signature_id")
+        if sid not in seen:
+            seen.add(sid)
+            unique.append(m)
+    members = unique
     write_member = next((m for m in members if _parse_modbus_write(m) is not None), members[0])
     facts = gather_physical_facts(write_member)
     for member in members:
@@ -813,6 +859,11 @@ def watch_eve_log():
 
             # only process alert-type events
             if event.get("event_type") != "alert":
+                continue
+
+            # skip alerts caused by this pipeline's own host-mode live reads
+            if (MODBUS_READ_SOURCE_IP and event.get("src_ip") == MODBUS_READ_SOURCE_IP
+                    and event.get("dest_ip") == PLC_IP):
                 continue
 
             key = group_key(event)
