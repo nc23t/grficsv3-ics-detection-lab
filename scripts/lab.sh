@@ -7,6 +7,7 @@
 #   scripts/lab.sh status           read-only health report (no sudo, unless DOCKER="sudo docker")
 #   scripts/lab.sh logs             follow Suricata's human-readable alert log
 #   scripts/lab.sh down [--keep-containers]   stop everything in reverse order
+#   scripts/lab.sh sync             pull from GitHub, update packages, check rules and unpushed work
 #
 # Layers, in dependency order:
 #   1. Simulation  (Docker containers)
@@ -20,17 +21,27 @@
 
 set -euo pipefail
 
-# ─── CONFIG (override via env vars or ~/.config/grficsv3/lab.conf) ───────────
+# ─── CONFIG ──────────────────────────────────────────────────────────────────
+# Load order (later wins): built-in defaults below < environment variables <
+# machines/<hostname>/lab.conf (in the repo, synced) < ~/.config/grficsv3/lab.conf
+# (private, this machine only). Keep secrets out of the repo file.
 
 LAB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONF_DIR="${LAB_CONF_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/grficsv3}"
 STATE_DIR="${LAB_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/grficsv3}"
+MACHINE="${LAB_MACHINE:-$(hostname -s)}"
+MACHINE_CONF="$LAB_ROOT/machines/$MACHINE/lab.conf"
 
-# Optional overrides file; sourced before defaults are applied.
-if [[ -f "$CONF_DIR/lab.conf" ]]; then
-    # shellcheck disable=SC1091
-    . "$CONF_DIR/lab.conf"
-fi
+# Both files are sourced before the defaults below are applied.
+LOADED_CONFS=()
+for _conf in "$MACHINE_CONF" "$CONF_DIR/lab.conf"; do
+    if [[ -f "$_conf" ]]; then
+        # shellcheck disable=SC1090
+        . "$_conf"
+        LOADED_CONFS+=("$_conf")
+    fi
+done
+unset _conf
 
 LAB_IFACE="${LAB_IFACE:-eno1}"                       # physical NIC (macvlan parent)
 # Per-machine settings. The defaults are the macvlan/eno1 setup; a bridge
@@ -44,6 +55,7 @@ MODBUS_READ_MODE="${MODBUS_READ_MODE:-docker}"       # passed to the pipeline: d
 MODBUS_READ_SOURCE_IP="${MODBUS_READ_SOURCE_IP:-}"   # passed to the pipeline: host's ICS address in host mode
 ALERT_GROUP_BY="${ALERT_GROUP_BY:-flow}"             # passed to the pipeline: flow | tuple
 SURICATA_CONF="${SURICATA_CONF:-/etc/suricata/suricata.yaml}"
+DEPLOYED_RULES="${DEPLOYED_RULES:-/etc/suricata/rules/local.rules}"   # the copy Suricata loads
 SURICATA_PIDFILE="${SURICATA_PIDFILE:-/run/suricata-lab.pid}"
 EVE_LOG="${EVE_LOG:-/var/log/suricata/eve.json}"
 FAST_LOG="${FAST_LOG:-/var/log/suricata/fast.log}"
@@ -146,7 +158,7 @@ preflight() {
     [[ -f "$GRFICS_DIR/docker-compose.yml" ]] || die "No docker-compose.yml in $GRFICS_DIR. Set GRFICS_DIR in lab.conf."
     local mods="flask flask_cors anthropic"
     [[ "$MODBUS_READ_MODE" == "host" ]] && mods+=" pymodbus"
-    "$PYTHON" -c "import ${mods// /, }" 2>/dev/null || die "Missing Python packages for $PYTHON. Run: $PYTHON -m pip install ${mods//_/-}"
+    "$PYTHON" -c "import ${mods// /, }" 2>/dev/null || die "Missing Python packages for $PYTHON. Run: $PYTHON -m pip install -r $LAB_ROOT/requirements.txt"
     # Capture interfaces are checked in start_suricata, not here: Docker bridges
     # (br-ics/br-dmz) only exist once the containers are up.
 
@@ -315,6 +327,66 @@ cmd_up() {
     (( FAILED == 0 )) || { warn "One or more layers failed. See the messages above."; exit 1; }
 }
 
+# ─── sync ────────────────────────────────────────────────────────────────────
+
+cmd_sync() {
+    cd "$LAB_ROOT"
+    say "Machine '$MACHINE', config: ${LOADED_CONFS[*]:-none (built-in defaults)}"
+
+    # 1. Pull. Refuse with local edits so a pull never mixes into unfinished work.
+    if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+        git status --short --untracked-files=no
+        die "Uncommitted changes (above). Commit and push them, or stash them, then sync again."
+    fi
+    local before after
+    before="$(git rev-parse HEAD)"
+    git pull --ff-only --quiet || die "Pull failed. Both machines have new commits or the network is down; run: git status"
+    after="$(git rev-parse HEAD)"
+
+    if [[ "$before" == "$after" ]]; then
+        say "Already up to date with GitHub."
+    else
+        say "Pulled:"
+        git --no-pager log --oneline "$before..$after"
+
+        # 2. Python packages, only when requirements.txt changed.
+        if ! git diff --quiet "$before" "$after" -- requirements.txt; then
+            say "requirements.txt changed, installing with $PYTHON..."
+            "$PYTHON" -m pip install -q -r requirements.txt \
+                || warn "pip failed. Run it by hand: $PYTHON -m pip install -r requirements.txt"
+        fi
+
+        # A running pipeline keeps the old code until restarted.
+        if ! git diff --quiet "$before" "$after" -- ics_alert_pipeline.py && pipeline_running; then
+            warn "ics_alert_pipeline.py changed. Restart it: scripts/lab.sh down --keep-containers && scripts/lab.sh up"
+        fi
+    fi
+
+    # 3. Rules: Suricata loads its own copy, not the repo file.
+    local same=""
+    if [[ -r "$DEPLOYED_RULES" ]]; then
+        cmp -s local.rules "$DEPLOYED_RULES" && same=1 || same=0
+    elif sudo -n true 2>/dev/null; then          # only if sudo is already cached, never prompts
+        sudo cmp -s local.rules "$DEPLOYED_RULES" && same=1 || same=0
+    fi
+    case "$same" in
+        1) say "local.rules matches $DEPLOYED_RULES." ;;
+        0) warn "local.rules differs from $DEPLOYED_RULES. Deploy it and reload Suricata's rules:"
+           warn "  sudo install -m 640 -o suricata -g suricata local.rules $DEPLOYED_RULES && sudo kill -USR2 \$(cat $SURICATA_PIDFILE)" ;;
+        *) say "Could not compare local.rules (needs sudo). Check with: sudo diff local.rules $DEPLOYED_RULES" ;;
+    esac
+
+    # 4. Work not yet on GitHub.
+    local ahead
+    ahead="$(git rev-list --count '@{u}..HEAD')"
+    if (( ahead > 0 )); then
+        warn "$ahead local commit(s) not pushed yet. Push them: git push"
+    fi
+    if [[ -n "$(git status --porcelain)" ]]; then
+        say "Untracked files present (git status). Commit them if they belong in the repo."
+    fi
+}
+
 # ─── status (read-only, no sudo) ─────────────────────────────────────────────
 
 cmd_status() {
@@ -395,8 +467,9 @@ case "${1:-}" in
     status)    cmd_status ;;
     logs)      cmd_logs ;;
     down)      shift; cmd_down "$@" ;;
+    sync)      cmd_sync ;;
     *)
-        sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac

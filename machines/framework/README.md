@@ -18,12 +18,7 @@ If upstream has moved on, `git am` on top of the newer commit usually works too,
 
 ## lab.conf
 
-Copy of `~/.config/grficsv3/lab.conf` for this laptop. It holds no secrets. To restore:
-
-```bash
-mkdir -p ~/.config/grficsv3
-cp ~/Projects/grficsv3-ics-detection-lab/machines/framework/lab.conf ~/.config/grficsv3/lab.conf
-```
+This laptop's settings. `scripts/lab.sh` loads it automatically because the hostname is `framework`, so there is nothing to restore. It holds no secrets; anything private goes in `~/.config/grficsv3/lab.conf` instead, which is loaded after it and wins.
 
 ## Not covered here
 

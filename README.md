@@ -200,14 +200,14 @@ All six custom rules load on Suricata 8.0.8 with no syntax or deprecation errors
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install flask flask-cors anthropic pymodbus
+.venv/bin/pip install -r requirements.txt
 ```
 
 `.env` holds `ANTHROPIC_API_KEY` and is listed in `.gitignore` along with `.venv/`. The pipeline reads `/var/log/suricata/eve.json`, which is Fedora's default path.
 
 ### Per-machine settings (lab.conf)
 
-The code is the same on every machine. `scripts/lab.sh` reads `~/.config/grficsv3/lab.conf` if it exists (it lives outside the repo), and its defaults match the original wired macvlan setup, so a machine without the file behaves as before. The laptop's file:
+The code is the same on every machine. `scripts/lab.sh` loads `machines/<hostname>/lab.conf` from the repo, then `~/.config/grficsv3/lab.conf` for private overrides, and its defaults match the original wired macvlan setup, so a machine without either file behaves as before. Run `scripts/lab.sh sync` at the start of a session to pull, update packages from `requirements.txt`, and check that the deployed `local.rules` matches the repo. The laptop's file (`machines/framework/lab.conf`):
 
 ```bash
 LAB_IFACES="br-ics br-dmz"                  # checked by preflight, shown on the dashboard

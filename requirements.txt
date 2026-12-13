@@ -1,0 +1,4 @@
+flask
+flask-cors
+anthropic
+pymodbus   # only used with MODBUS_READ_MODE=host
